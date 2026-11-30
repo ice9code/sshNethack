@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">sshNethack</string>
+    <string name="notif_channel_name">SSH Game Session</string>
+    <string name="notif_channel_desc">Keeps active NetHack SSH connection alive in background</string>
+    <string name="notif_disconnect">Disconnect</string>
+</resources>
