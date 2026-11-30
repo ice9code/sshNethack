@@ -44,6 +44,7 @@ data class TerminalUiState(
     val parsed: NetHackParsedState = NetHackParsedState(),
     val displayMode: AppDisplayMode = AppDisplayMode.GAME,
     val isInDungeon: Boolean = false,
+    val isInitializingDungeon: Boolean = false,
     val ctrlArmed: Boolean = false,
     val metaArmed: Boolean = false,
     val runPrefixArmed: Boolean = false,
@@ -80,6 +81,9 @@ class NetHackViewModel(application: Application) : AndroidViewModel(application)
 
     private val dirtyFlag = AtomicBoolean(false)
     private var lastAutoOpenedMenuSignature: String? = null
+    private var lastAutoExpandedPromptText: String? = null
+    private var awaitingAutoExpandedMenu = false
+    private var autoDismissPromptMenu = false
 
     private data class PendingMove(
         val dir: Direction8,
@@ -98,10 +102,12 @@ class NetHackViewModel(application: Application) : AndroidViewModel(application)
     private var hasCompletedOptionsProbe = false
     private var hasConfirmedOptionsMode = false
     private var isProbingOptions = false
+    private var isClosingOptionsProbe = false
     private var optionsProbePagesSent = 0
     private var lastProbedPageHash = 0
     private var optionsProbeStartJob: kotlinx.coroutines.Job? = null
     private var optionsProbeTimeoutJob: kotlinx.coroutines.Job? = null
+    private var optionsProbeCloseJob: kotlinx.coroutines.Job? = null
 
     init {
         // Coalesce incoming SSH byte chunks into ~60fps frame snapshots
@@ -123,6 +129,13 @@ class NetHackViewModel(application: Application) : AndroidViewModel(application)
         val snap = emulator.snapshot()
         val parsed = parser.parse(snap)
 
+        // 0. If we just sent Esc to close the `O` menu, wait until the dungeon map is cleanly redrawn
+        if (isClosingOptionsProbe && parsed.status.hasVitals && parsed.activeMenu == null) {
+            isClosingOptionsProbe = false
+            optionsProbeCloseJob?.cancel()
+            optionsProbeCloseJob = null
+        }
+
         // 1. Passively sync `number_pad` whenever NetHack's Options (`O`) menu displays it
         parsed.detectedNumberPadMode?.let { detected ->
             hasConfirmedOptionsMode = true
@@ -138,9 +151,16 @@ class NetHackViewModel(application: Application) : AndroidViewModel(application)
         driveStartupOptionsProbe(parsed)
 
         // 3. Fallback auto-recovery ONLY if `O` has not already confirmed the exact server mode
-        if (!isProbingOptions && !hasConfirmedOptionsMode) {
+        if (!isProbingOptions && !isClosingOptionsProbe && !hasConfirmedOptionsMode) {
             checkAndAutoRecoverMovementMode(snap, parsed)
         }
+
+        val readyToStartProbe = !hasCompletedOptionsProbe &&
+            parsed.status.hasVitals &&
+            !parsed.hasMorePrompt &&
+            parsed.activeMenu == null &&
+            parsed.promptChoices.isEmpty()
+        val initializingDungeon = isProbingOptions || isClosingOptionsProbe || readyToStartProbe
 
         _uiState.update { prev ->
             // Once dungeon vitals appear, stay in dungeon state even during full-screen menus (`O`, `i`, `Ctrl+X`);
@@ -156,10 +176,13 @@ class NetHackViewModel(application: Application) : AndroidViewModel(application)
                 else -> prev.isInDungeon
             }
 
-            // While silently probing `O` for `number_pad`, keep previous dungeon canvas & status frozen
-            // so the user doesn't see options pages flashing or mode switching!
-            if (isProbingOptions) {
-                return@update prev.copy(isInDungeon = nextInDungeon)
+            // While silently probing `O` for `number_pad` (or waiting for Esc to redraw dungeon),
+            // keep dungeon hidden behind "초기화 중..." so the user never sees options pages flashing!
+            if (isProbingOptions || isClosingOptionsProbe) {
+                return@update prev.copy(
+                    isInDungeon = nextInDungeon,
+                    isInitializingDungeon = nextInDungeon
+                )
             }
 
             var nextTab = if (prev.displayMode == AppDisplayMode.TERMINAL) {
@@ -171,6 +194,34 @@ class NetHackViewModel(application: Application) : AndroidViewModel(application)
             val menuSig = parsed.activeMenu?.let { m ->
                 "${m.title}|${m.items.size}|${m.footerPrompt}"
             }
+
+            // Auto-expand item selection prompts (`[... ?*]`, e.g. `w`, `e`, `q`, `r`, `d`) by sending `?`
+            // and opening the full-screen menu as soon as the server sends the item list.
+            if (prev.displayMode == AppDisplayMode.GAME && nextInDungeon) {
+                val hasQuestionChoice = '?' in parsed.promptChoices && !parsed.hasMorePrompt
+                if (hasQuestionChoice && menuSig == null) {
+                    if (parsed.topMessage != lastAutoExpandedPromptText) {
+                        lastAutoExpandedPromptText = parsed.topMessage
+                        awaitingAutoExpandedMenu = true
+                        sshManager.sendText("?")
+                    }
+                } else if (!hasQuestionChoice && menuSig == null) {
+                    lastAutoExpandedPromptText = null
+                    awaitingAutoExpandedMenu = false
+                }
+
+                if (awaitingAutoExpandedMenu && menuSig != null) {
+                    awaitingAutoExpandedMenu = false
+                    autoDismissPromptMenu = true
+                    lastAutoOpenedMenuSignature = menuSig
+                    nextTab = FullScreenTab.INVENTORY
+                } else if (autoDismissPromptMenu && menuSig == null && nextTab == FullScreenTab.INVENTORY) {
+                    autoDismissPromptMenu = false
+                    lastAutoOpenedMenuSignature = null
+                    nextTab = FullScreenTab.NONE
+                }
+            }
+
             if (prev.displayMode == AppDisplayMode.GAME && nextInDungeon && prev.preferences.autoPopupMenus) {
                 if (menuSig != null && menuSig != lastAutoOpenedMenuSignature && nextTab == FullScreenTab.NONE) {
                     lastAutoOpenedMenuSignature = menuSig
@@ -187,16 +238,16 @@ class NetHackViewModel(application: Application) : AndroidViewModel(application)
                 snapshot = snap,
                 parsed = parsed,
                 isInDungeon = nextInDungeon,
+                isInitializingDungeon = nextInDungeon && initializingDungeon,
                 fullScreenTab = nextTab
             )
         }
     }
 
     private fun driveStartupOptionsProbe(parsed: NetHackParsedState) {
-        if (!parsed.status.hasVitals) return
-
         // Schedule startup `O` probe once gameplay settles with no --More-- / menu / prompt blocking
         if (!hasCompletedOptionsProbe && !isProbingOptions) {
+            if (!parsed.status.hasVitals) return
             val ready = !parsed.hasMorePrompt && parsed.activeMenu == null && parsed.promptChoices.isEmpty()
             if (!ready) {
                 optionsProbeStartJob?.cancel()
@@ -260,16 +311,38 @@ class NetHackViewModel(application: Application) : AndroidViewModel(application)
         optionsProbeStartJob = null
         optionsProbeTimeoutJob?.cancel()
         optionsProbeTimeoutJob = null
+        optionsProbeCloseJob?.cancel()
+        optionsProbeCloseJob = null
         if (sendEscape) {
+            isClosingOptionsProbe = true
             sshManager.sendBytes(byteArrayOf(0x1B))
-        }
-        // Ensure UI unfreezes cleanly even if no further bytes arrive
-        viewModelScope.launch {
-            delay(120L)
-            if (!isProbingOptions) {
-                val snap = emulator.snapshot()
-                val parsed = parser.parse(snap)
-                _uiState.update { it.copy(snapshot = snap, parsed = parsed) }
+            // Safety fallback in case server doesn't redraw vitals within 600ms
+            optionsProbeCloseJob = viewModelScope.launch {
+                delay(600L)
+                if (isClosingOptionsProbe) {
+                    isClosingOptionsProbe = false
+                    val snap = emulator.snapshot()
+                    val parsed = parser.parse(snap)
+                    _uiState.update {
+                        it.copy(
+                            snapshot = snap,
+                            parsed = parsed,
+                            isInitializingDungeon = false
+                        )
+                    }
+                }
+                optionsProbeCloseJob = null
+            }
+        } else {
+            isClosingOptionsProbe = false
+            val snap = emulator.snapshot()
+            val parsed = parser.parse(snap)
+            _uiState.update {
+                it.copy(
+                    snapshot = snap,
+                    parsed = parsed,
+                    isInitializingDungeon = false
+                )
             }
         }
     }
@@ -282,8 +355,14 @@ class NetHackViewModel(application: Application) : AndroidViewModel(application)
             return
         }
 
-        // If cursor actually moved on the dungeon map, our current mode is confirmed valid
-        if (snap.cursorRow != move.baselineRow || snap.cursorCol != move.baselineCol) {
+        // If player '@' actually moved on the dungeon map, our current mode is confirmed valid.
+        // Use stable parsed.playerRow/Col rather than snap.cursorRow/Col because error/prompt
+        // messages move the terminal cursor to Row 0 even though '@' did not move.
+        val curPlayerRow = parsed.playerRow
+        val curPlayerCol = parsed.playerCol
+        if (curPlayerRow != null && curPlayerCol != null &&
+            (curPlayerRow != move.baselineRow || curPlayerCol != move.baselineCol)
+        ) {
             pendingMove = null
             return
         }
@@ -352,15 +431,21 @@ class NetHackViewModel(application: Application) : AndroidViewModel(application)
         emulator.resize(config.cols, config.rows)
         parser.reset()
         lastAutoOpenedMenuSignature = null
+        lastAutoExpandedPromptText = null
+        awaitingAutoExpandedMenu = false
+        autoDismissPromptMenu = false
         hasCompletedOptionsProbe = false
         hasConfirmedOptionsMode = false
         isProbingOptions = false
+        isClosingOptionsProbe = false
         optionsProbePagesSent = 0
         lastProbedPageHash = 0
         optionsProbeStartJob?.cancel()
         optionsProbeStartJob = null
         optionsProbeTimeoutJob?.cancel()
         optionsProbeTimeoutJob = null
+        optionsProbeCloseJob?.cancel()
+        optionsProbeCloseJob = null
         pendingMove = null
         _uiState.update {
             it.copy(
@@ -368,6 +453,7 @@ class NetHackViewModel(application: Application) : AndroidViewModel(application)
                 parsed = NetHackParsedState(),
                 displayMode = AppDisplayMode.GAME,
                 isInDungeon = false,
+                isInitializingDungeon = false,
                 ctrlArmed = false,
                 metaArmed = false,
                 runPrefixArmed = false,
@@ -386,10 +472,29 @@ class NetHackViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun disconnect() {
+        optionsProbeStartJob?.cancel()
+        optionsProbeStartJob = null
+        optionsProbeTimeoutJob?.cancel()
+        optionsProbeTimeoutJob = null
+        optionsProbeCloseJob?.cancel()
+        optionsProbeCloseJob = null
+        isProbingOptions = false
+        isClosingOptionsProbe = false
+        lastAutoExpandedPromptText = null
+        awaitingAutoExpandedMenu = false
+        autoDismissPromptMenu = false
+        pendingMove = null
         sshManager.disconnect()
         SshForegroundService.stop(appContext)
         _uiState.update {
-            it.copy(fullScreenTab = FullScreenTab.NONE, ctrlArmed = false, metaArmed = false)
+            it.copy(
+                isInDungeon = false,
+                isInitializingDungeon = false,
+                fullScreenTab = FullScreenTab.NONE,
+                ctrlArmed = false,
+                metaArmed = false,
+                runPrefixArmed = false
+            )
         }
     }
 
@@ -428,6 +533,9 @@ class NetHackViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun setFullScreenTab(tab: FullScreenTab) {
+        if (tab == FullScreenTab.NONE) {
+            autoDismissPromptMenu = false
+        }
         _uiState.update { it.copy(fullScreenTab = tab) }
     }
 
@@ -470,6 +578,12 @@ class NetHackViewModel(application: Application) : AndroidViewModel(application)
             payload = ch.toString().toByteArray(Charsets.UTF_8)
         }
 
+        val topMsg = state.parsed.topMessage.trim()
+        val isLikelyInputPrompt = topMsg.startsWith("#") ||
+            topMsg.endsWith("?") ||
+            topMsg.endsWith(":") ||
+            topMsg.contains("[")
+
         if (state.ctrlArmed || state.metaArmed) {
             _uiState.update { it.copy(ctrlArmed = false, metaArmed = false) }
         } else if (ch == 'i' &&
@@ -477,7 +591,8 @@ class NetHackViewModel(application: Application) : AndroidViewModel(application)
             state.isInDungeon &&
             state.parsed.activeMenu == null &&
             state.parsed.promptChoices.isEmpty() &&
-            !state.parsed.hasMorePrompt
+            !state.parsed.hasMorePrompt &&
+            !isLikelyInputPrompt
         ) {
             _uiState.update { it.copy(fullScreenTab = FullScreenTab.INVENTORY) }
         }
@@ -553,8 +668,8 @@ class NetHackViewModel(application: Application) : AndroidViewModel(application)
                 modeUsed = mode,
                 sentAtMs = System.currentTimeMillis(),
                 baselineVersion = snap.version,
-                baselineRow = snap.cursorRow,
-                baselineCol = snap.cursorCol
+                baselineRow = state.parsed.playerRow ?: snap.cursorRow,
+                baselineCol = state.parsed.playerCol ?: snap.cursorCol
             )
         }
 

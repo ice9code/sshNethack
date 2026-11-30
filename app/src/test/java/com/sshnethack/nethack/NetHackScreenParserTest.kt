@@ -2,6 +2,7 @@ package com.sshnethack.nethack
 
 import com.sshnethack.terminal.AnsiTerminalEmulator
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -114,6 +115,23 @@ class NetHackScreenParserTest {
     }
 
     @Test
+    fun `extracts item prompt choices including question mark and asterisk without bogus or letters`() {
+        val parser = NetHackScreenParser()
+
+        val emu1 = AnsiTerminalEmulator(cols = 80, rows = 24)
+        emu1.processText("\u001b[1;1HWhat do you want to eat? [a-ce or ?*]")
+        assertEquals(listOf('a', 'b', 'c', 'e', '?', '*'), parser.parse(emu1.snapshot()).promptChoices)
+
+        val emu2 = AnsiTerminalEmulator(cols = 80, rows = 24)
+        emu2.processText("\u001b[1;1HWhat do you want to drop? [a-zA-Z$ or ?*]")
+        assertEquals(listOf('$', '?', '*'), parser.parse(emu2.snapshot()).promptChoices)
+
+        val emu3 = AnsiTerminalEmulator(cols = 80, rows = 24)
+        emu3.processText("\u001b[1;1HWhat do you want to wield? [- dg or ?*]")
+        assertEquals(listOf('-', 'd', 'g', '?', '*'), parser.parse(emu3.snapshot()).promptChoices)
+    }
+
+    @Test
     fun `detects number_pad option from O menu lines`() {
         assertEquals(
             com.sshnethack.ssh.MovementMode.VI_KEYS,
@@ -152,5 +170,61 @@ class NetHackScreenParserTest {
         val state2 = parser.parse(emu.snapshot())
         assertEquals(10, state2.playerRow)
         assertEquals(23, state2.playerCol)
+    }
+
+    @Test
+    fun `detects dynamic dungeon context for stairs, container, closed door, and quiver`() {
+        val emu = AnsiTerminalEmulator(cols = 80, rows = 24)
+        emu.processText("\u001b[10;20H<+\u001b[11;20H@")
+        emu.processText("\u001b[23;1H Hero  St:12 Dx:14 Co:14 In:16 Wi:12 Ch:10  Neutral")
+        emu.processText("\u001b[24;1H Dlvl:1  $:0  HP:14(14) Pw:4(4) AC:6  Xp:1/0 T:1")
+        emu.processText("\u001b[11;20H")
+
+        val parser = NetHackScreenParser()
+        val s1 = parser.parse(emu.snapshot())
+        assertTrue(s1.dungeonContext.nearClosedDoor)
+
+        // Step up onto '<' (stairs up) while a chest message is also shown and ammo is quivered
+        emu.processText("\u001b[1;1HYou see here a large box. You now have 12 arrows in your quiver.")
+        emu.processText("\u001b[10;20H@\u001b[11;20H.\u001b[10;20H")
+        val s2 = parser.parse(emu.snapshot())
+        assertTrue(s2.dungeonContext.onStairsUp)
+        assertTrue(s2.dungeonContext.onContainer)
+        assertTrue(s2.dungeonContext.hasQuiveredAmmo)
+    }
+
+    @Test
+    fun `clears remembered floor glyphs when changing dungeon level`() {
+        val emu = AnsiTerminalEmulator(cols = 80, rows = 24)
+        emu.processText("\u001b[10;20H<\u001b[11;20H@")
+        emu.processText("\u001b[23;1H Hero  St:12 Dx:14 Co:14 In:16 Wi:12 Ch:10  Neutral")
+        emu.processText("\u001b[24;1H Dlvl:1  $:0  HP:14(14) Pw:4(4) AC:6  Xp:1/0 T:1")
+        emu.processText("\u001b[11;20H")
+
+        val parser = NetHackScreenParser()
+        parser.parse(emu.snapshot())
+
+        // Descend to Dlvl:2 and land at row 10, col 20 where Dlvl:1 previously had '<'
+        emu.processText("\u001b[2J\u001b[10;20H@")
+        emu.processText("\u001b[23;1H Hero  St:12 Dx:14 Co:14 In:16 Wi:12 Ch:10  Neutral")
+        emu.processText("\u001b[24;1H Dlvl:2  $:0  HP:14(14) Pw:4(4) AC:6  Xp:1/0 T:2")
+        emu.processText("\u001b[10;20H")
+
+        val s2 = parser.parse(emu.snapshot())
+        assertFalse(s2.dungeonContext.onStairsUp)
+    }
+
+    @Test
+    fun `does not parse bracketed option values on full-width menu as prompt choices`() {
+        val emu = AnsiTerminalEmulator(cols = 80, rows = 24)
+        emu.processText("\u001b[1;1Ha - autodig                         [off]")
+        emu.processText("\u001b[2;1Hb - autopickup                      [on]")
+        emu.processText("\u001b[3;1H(1 of 3)")
+
+        val parser = NetHackScreenParser()
+        val parsed = parser.parse(emu.snapshot())
+
+        assertNotNull(parsed.activeMenu)
+        assertTrue(parsed.promptChoices.isEmpty())
     }
 }

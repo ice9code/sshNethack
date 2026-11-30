@@ -16,8 +16,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.EditNote
-import androidx.compose.material.icons.filled.Gamepad
 import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -36,15 +36,16 @@ import com.sshnethack.nethack.Direction8
 import com.sshnethack.nethack.NetHackParsedState
 import com.sshnethack.ssh.MovementMode
 
-private data class QuickMacro(
+private data class DynamicAction(
+    val id: String,
     val label: String,
-    val accent: Color = TextPrimary,
+    val accent: Color,
+    val highlighted: Boolean = false,
     val onClick: () -> Unit
 )
 
 /**
  * Clean bottom toolbar for pure Terminal Mode (SSH login, dgamelaunch, raw terminal interaction).
- * Provides standard keyboard access plus essential terminal keys (`Esc`, `Ctrl`, `Tab`) without any game UI.
  */
 @Composable
 fun TerminalModeBar(
@@ -97,28 +98,80 @@ fun TerminalModeBar(
 }
 
 /**
- * Streamlined NetHack Game Pad (shown ONLY once actual gameplay has started):
- * - Prioritizes the most frequently used NetHack gameplay commands right up front.
- * - Omits low-value terminal keys (Space, Enter, Esc, Ctrl, Tab) from the main pad.
- * - Surfaces contextual `[ynq]` / `--More--` responses only when NetHack actively prompts.
+ * Zero-scroll, Context-Aware NetHack Quick Board:
+ * - Row 1 (Dynamic Context Row): Automatically adapts to `@`'s surroundings & quiver state
+ *   (e.g., `<` -> `▲ 윗층`, `>` -> `▼ 아래층`, Chest/Box -> `상자 열기`, Quivered -> `f 발사`,
+ *    Items -> `, 줍기`, Closed Door `+` -> `o 문열기`, Trap `^` -> `함정해제`, Hungry -> `e 먹기`).
+ * - Row 2 (Fixed Dungeon Core Row): Non-scrolling dungeon-view actions (`i 가방`, `s 탐색`, `차기`, `기타 명령`).
+ * - Optional Collapsible 8-Way D-Pad sits cleanly beside the core dungeon buttons.
  */
 @Composable
 fun QuickActionBar(
     parsed: NetHackParsedState,
-    runArmed: Boolean,
-    showDpad: Boolean,
     movementMode: MovementMode,
     onDirection: (Direction8) -> Unit,
     onOpenInventory: () -> Unit,
+    onOpenMoreCommands: () -> Unit,
+    onShowSoftKeyboard: () -> Unit,
     onSendChar: (Char) -> Unit,
     onSendCtrl: (Char) -> Unit,
     onSendMeta: (Char) -> Unit,
-    onSendRaw: (String) -> Unit,
-    onToggleRun: () -> Unit,
-    onToggleDpad: () -> Unit,
-    onShowSoftKeyboard: () -> Unit,
-    onToggleLineInput: () -> Unit
+    onSendRaw: (String) -> Unit
 ) {
+    val ctx = parsed.dungeonContext
+
+    // Build up to 4 dynamic context actions (no horizontal scrolling!)
+    val dynamicActions = buildList {
+        if (ctx.onStairsUp) {
+            add(DynamicAction("up", "▲ 윗층", AccentPurple, highlighted = true) { onSendChar('<') })
+        }
+        if (ctx.onStairsDown) {
+            add(DynamicAction("down", "▼ 아래층", AccentPurple, highlighted = true) { onSendChar('>') })
+        }
+        if (ctx.onContainer) {
+            add(DynamicAction("loot", "상자 열기", AccentAmber, highlighted = true) { onSendRaw("#loot\r") })
+        }
+        if (ctx.hasQuiveredAmmo) {
+            add(DynamicAction("fire", "f 발사", AccentAmber, highlighted = true) { onSendChar('f') })
+        }
+        if (ctx.onItems) {
+            add(DynamicAction("pickup", ", 줍기", AccentGreen, highlighted = true) { onSendChar(',') })
+        }
+        if (ctx.onAltar) {
+            add(DynamicAction("pray", "기도", AccentBlue, highlighted = true) { onSendRaw("#pray\r") })
+        }
+        if (ctx.onFountain) {
+            add(DynamicAction("drink", "마시기", AccentBlue, highlighted = true) { onSendChar('q') })
+        }
+        if (ctx.nearTrap) {
+            add(DynamicAction("untrap", "함정해제", AccentRed, highlighted = true) { onSendRaw("#untrap\r") })
+        }
+        if (ctx.nearClosedDoor) {
+            add(DynamicAction("open", "o 문열기", AccentBlue, highlighted = true) { onSendChar('o') })
+        }
+        if (ctx.onCorpse || ctx.isHungry) {
+            add(DynamicAction("eat", "e 먹기", AccentGreen, highlighted = true) { onSendChar('e') })
+        }
+        if (ctx.isLowHp && none { it.id == "pray" }) {
+            add(DynamicAction("pray_hp", "긴급 기도", AccentRed, highlighted = true) { onSendRaw("#pray\r") })
+        }
+
+        // Fill remaining slots up to 4 with essential dungeon-view actions so layout stays stable
+        val fallbacks = listOf(
+            DynamicAction("open", "o 문열기", TextPrimary) { onSendChar('o') },
+            DynamicAction("pickup", ", 줍기", AccentAmber) { onSendChar(',') },
+            DynamicAction("close", "c 문닫기", TextPrimary) { onSendChar('c') },
+            DynamicAction("throw", "t 던지기", TextPrimary) { onSendChar('t') },
+            DynamicAction("farlook", "; 보기", TextPrimary) { onSendChar(';') }
+        )
+        for (fb in fallbacks) {
+            if (size >= 4) break
+            if (none { it.id == fb.id }) {
+                add(fb)
+            }
+        }
+    }.take(4)
+
     Surface(
         color = SurfaceDark,
         border = BorderStroke(0.5.dp, BorderSubtle),
@@ -132,11 +185,11 @@ fun QuickActionBar(
                 .padding(horizontal = 6.dp, vertical = 5.dp),
             verticalArrangement = Arrangement.spacedBy(5.dp)
         ) {
-            // Contextual Prompt Strip (appears ONLY when NetHack asks [ynq] or --More--)
+            // Contextual Prompt Strip (appears ONLY when NetHack asks [ynq], [a-ce or ?*], or --More--)
             if (parsed.promptChoices.isNotEmpty() || parsed.hasMorePrompt) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                     modifier = Modifier
                         .fillMaxWidth()
                         .horizontalScroll(rememberScrollState())
@@ -156,167 +209,122 @@ fun QuickActionBar(
                             onClick = { onSendChar(' ') }
                         )
                     }
-                    parsed.promptChoices.forEach { choice ->
+                    // Prioritize `?` (list) and `*` (all) so they are always immediately visible
+                    val orderedChoices = buildList {
+                        if ('?' in parsed.promptChoices) add('?')
+                        if ('*' in parsed.promptChoices) add('*')
+                        parsed.promptChoices.forEach { ch ->
+                            if (ch != '?' && ch != '*') add(ch)
+                        }
+                    }
+                    orderedChoices.take(8).forEach { choice ->
+                        val (chipLabel, chipAccent) = when (choice) {
+                            '?' -> "? 목록" to AccentBlue
+                            '*' -> "* 전체" to AccentPurple
+                            '-' -> "- 맨손" to AccentAmber
+                            else -> choice.toString() to AccentGreen
+                        }
                         KeyChip(
-                            label = choice.toString(),
-                            accent = AccentGreen,
+                            label = chipLabel,
+                            accent = chipAccent,
                             active = true,
                             onClick = { onSendChar(choice) }
+                        )
+                    }
+                    if (parsed.promptChoices.isNotEmpty()) {
+                        KeyChip(
+                            label = "Esc",
+                            accent = AccentRed,
+                            active = false,
+                            onClick = { onSendRaw("\u001b") }
                         )
                     }
                 }
             }
 
-            // Collapsible 8-Way D-Pad + 9 Most Frequent NetHack Commands Grid
-            if (showDpad) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    val labels = if (movementMode == MovementMode.VI_KEYS) {
-                        arrayOf("↖ y", "↑ k", "↗ u", "← h", "· .", "→ l", "↙ b", "↓ j", "↘ n")
-                    } else {
-                        arrayOf("↖ 7", "↑ 8", "↗ 9", "← 4", "· .", "→ 6", "↙ 1", "↓ 2", "↘ 3")
-                    }
-
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            DpadKey(labels[0], runArmed) { onDirection(Direction8.NW) }
-                            DpadKey(labels[1], runArmed) { onDirection(Direction8.N) }
-                            DpadKey(labels[2], runArmed) { onDirection(Direction8.NE) }
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            DpadKey(labels[3], runArmed) { onDirection(Direction8.W) }
-                            DpadKey(labels[4], false, isCenter = true) { onDirection(Direction8.WAIT) }
-                            DpadKey(labels[5], runArmed) { onDirection(Direction8.E) }
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            DpadKey(labels[6], runArmed) { onDirection(Direction8.SW) }
-                            DpadKey(labels[7], runArmed) { onDirection(Direction8.S) }
-                            DpadKey(labels[8], runArmed) { onDirection(Direction8.SE) }
-                        }
-                    }
-
-                    // 3x3 Most Frequently Used NetHack Commands
-                    Column(
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            ActionGridButton("i 가방", Modifier.weight(1f), AccentGreen) { onOpenInventory() }
-                            ActionGridButton(", 줍기", Modifier.weight(1f), AccentAmber) { onSendChar(',') }
-                            ActionGridButton("s 탐색", Modifier.weight(1f), AccentBlue) { onSendChar('s') }
-                        }
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            ActionGridButton("o 열기", Modifier.weight(1f), TextPrimary) { onSendChar('o') }
-                            ActionGridButton("c 닫기", Modifier.weight(1f), TextPrimary) { onSendChar('c') }
-                            ActionGridButton("차기", Modifier.weight(1f), AccentRed) { onSendCtrl('d') }
-                        }
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            ActionGridButton("e 먹기", Modifier.weight(1f), TextPrimary) { onSendChar('e') }
-                            ActionGridButton("q 마시기", Modifier.weight(1f), TextPrimary) { onSendChar('q') }
-                            ActionGridButton("r 읽기", Modifier.weight(1f), TextPrimary) { onSendChar('r') }
-                        }
-                    }
+            // Row 1: Dynamic Context-Aware Dungeon Bar (4 equal-width buttons, zero scroll!)
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                dynamicActions.forEach { act ->
+                    ActionGridButton(
+                        label = act.label,
+                        modifier = Modifier.weight(1f),
+                        tint = act.accent,
+                        active = act.highlighted,
+                        onClick = act.onClick
+                    )
                 }
             }
 
-            // Frequently-Used NetHack Command Strip (most used commands FIRST!)
+            // D-Pad + Fixed Dungeon-View Core Actions (zero horizontal scroll!)
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
             ) {
-                val primaryMacros = if (!showDpad) {
-                    listOf(
-                        QuickMacro("i 가방", AccentGreen) { onOpenInventory() },
-                        QuickMacro(", 줍기", AccentAmber) { onSendChar(',') },
-                        QuickMacro("s 탐색", AccentBlue) { onSendChar('s') },
-                        QuickMacro("o 열기") { onSendChar('o') },
-                        QuickMacro("c 닫기") { onSendChar('c') },
-                        QuickMacro("차기", AccentRed) { onSendCtrl('d') },
-                        QuickMacro("e 먹기") { onSendChar('e') },
-                        QuickMacro("q 마시기") { onSendChar('q') },
-                        QuickMacro("r 읽기") { onSendChar('r') }
-                    )
+                val labels = if (movementMode == MovementMode.VI_KEYS) {
+                    arrayOf("↖ y", "↑ k", "↗ u", "← h", "· .", "→ l", "↙ b", "↓ j", "↘ n")
                 } else {
-                    emptyList()
+                    arrayOf("↖ 7", "↑ 8", "↗ 9", "← 4", "· .", "→ 6", "↙ 1", "↓ 2", "↘ 3")
                 }
 
-                primaryMacros.forEach { macro ->
-                    KeyChip(label = macro.label, accent = macro.accent, onClick = macro.onClick)
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        DpadKey(labels[0]) { onDirection(Direction8.NW) }
+                        DpadKey(labels[1]) { onDirection(Direction8.N) }
+                        DpadKey(labels[2]) { onDirection(Direction8.NE) }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        DpadKey(labels[3]) { onDirection(Direction8.W) }
+                        DpadKey(labels[4], isCenter = true) { onDirection(Direction8.WAIT) }
+                        DpadKey(labels[5]) { onDirection(Direction8.E) }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        DpadKey(labels[6]) { onDirection(Direction8.SW) }
+                        DpadKey(labels[7]) { onDirection(Direction8.S) }
+                        DpadKey(labels[8]) { onDirection(Direction8.SE) }
+                    }
                 }
 
-                KeyChip(
-                    label = "Run",
-                    accent = AccentAmber,
-                    active = runArmed,
-                    onClick = onToggleRun
-                )
-
-                val secondaryMacros = listOf(
-                    QuickMacro("S 저장", AccentBlue) { onSendChar('S') },
-                    QuickMacro("< 위계단", AccentPurple) { onSendChar('<') },
-                    QuickMacro("> 아래계단", AccentPurple) { onSendChar('>') },
-                    QuickMacro(": 발밑") { onSendChar(':') },
-                    QuickMacro("; 둘러보기") { onSendChar(';') },
-                    QuickMacro("w 무기") { onSendChar('w') },
-                    QuickMacro("W 입기") { onSendChar('W') },
-                    QuickMacro("T 벗기") { onSendChar('T') },
-                    QuickMacro("d 버리기") { onSendChar('d') },
-                    QuickMacro("a 사용") { onSendChar('a') },
-                    QuickMacro("z 지팡이") { onSendChar('z') },
-                    QuickMacro("t 던지기") { onSendChar('t') },
-                    QuickMacro("f 발사") { onSendChar('f') },
-                    QuickMacro("Z 주문") { onSendChar('Z') },
-                    QuickMacro("기도", AccentBlue) { onSendMeta('p') },
-                    QuickMacro("상자열기") { onSendMeta('l') },
-                    QuickMacro("담그기") { onSendMeta('d') },
-                    QuickMacro("함정해제") { onSendMeta('u') },
-                    QuickMacro("이전로그") { onSendCtrl('p') },
-                    QuickMacro("Elbereth", AccentGreen) { onSendRaw("E-Elbereth\r") },
-                    QuickMacro("# 확장명령") { onSendChar('#') },
-                    QuickMacro("? 도움말") { onSendChar('?') }
-                )
-
-                secondaryMacros.forEach { macro ->
-                    KeyChip(label = macro.label, accent = macro.accent, onClick = macro.onClick)
+                // 2x3 Fixed Dungeon Core Cluster + Prominent "기타 명령"
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        ActionGridButton("i 가방", Modifier.weight(1f), AccentGreen) { onOpenInventory() }
+                        ActionGridButton("s 탐색", Modifier.weight(1f), AccentBlue) { onSendChar('s') }
+                    }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        ActionGridButton("차기", Modifier.weight(1f), AccentRed) { onSendCtrl('d') }
+                        ActionGridButton("키보드", Modifier.weight(1f), AccentAmber) { onShowSoftKeyboard() }
+                    }
+                    Button(
+                        onClick = onOpenMoreCommands,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AccentBlue.copy(alpha = 0.22f),
+                            contentColor = AccentBlue
+                        ),
+                        border = BorderStroke(1.dp, AccentBlue.copy(alpha = 0.7f)),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        shape = RoundedCornerShape(7.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(34.dp)
+                    ) {
+                        Icon(Icons.Default.Apps, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("기타 명령", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
                 }
-
-                // Utility toggles placed at the end so gameplay commands come first
-                IconToggleChip(
-                    icon = Icons.Default.Gamepad,
-                    label = "D-Pad",
-                    active = showDpad,
-                    accent = AccentGreen,
-                    onClick = onToggleDpad
-                )
-                IconToggleChip(
-                    icon = Icons.Default.Keyboard,
-                    label = "키보드",
-                    active = false,
-                    accent = AccentBlue,
-                    onClick = onShowSoftKeyboard
-                )
-                IconToggleChip(
-                    icon = Icons.Default.EditNote,
-                    label = "문장/#",
-                    active = false,
-                    accent = AccentAmber,
-                    onClick = onToggleLineInput
-                )
             }
         }
     }
@@ -325,21 +333,13 @@ fun QuickActionBar(
 @Composable
 private fun DpadKey(
     label: String,
-    runHighlight: Boolean,
     isCenter: Boolean = false,
     onClick: () -> Unit
 ) {
     Surface(
         onClick = onClick,
-        color = when {
-            runHighlight -> AccentAmber.copy(alpha = 0.2f)
-            isCenter -> SurfaceDark
-            else -> SurfaceElevated
-        },
-        border = BorderStroke(
-            1.dp,
-            if (runHighlight) AccentAmber else BorderSubtle
-        ),
+        color = if (isCenter) SurfaceDark else SurfaceElevated,
+        border = BorderStroke(1.dp, BorderSubtle),
         shape = RoundedCornerShape(7.dp),
         modifier = Modifier
             .width(50.dp)
@@ -354,7 +354,7 @@ private fun DpadKey(
                 fontFamily = FontFamily.Monospace,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
-                color = if (runHighlight) AccentAmber else TextPrimary
+                color = TextPrimary
             )
         }
     }
@@ -371,7 +371,7 @@ private fun ActionGridButton(
     Button(
         onClick = onClick,
         colors = ButtonDefaults.buttonColors(
-            containerColor = if (active) tint.copy(alpha = 0.28f) else SurfaceElevated,
+            containerColor = if (active) tint.copy(alpha = 0.24f) else SurfaceElevated,
             contentColor = tint
         ),
         border = BorderStroke(1.dp, if (active) tint else BorderSubtle),
@@ -408,7 +408,7 @@ private fun KeyChip(
         ) {
             Text(
                 text = label,
-                color = if (active) accent else accent,
+                color = accent,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
                 fontSize = 11.sp

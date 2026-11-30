@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -168,12 +169,13 @@ fun PinnedHudBar(
                 }
             }
 
-            // Row 2 (Game Mode in dungeon ONLY): Tappable Live Message Banner + --More-- / Active Menu triggers
+            // Row 2 (Game Mode in dungeon ONLY): Fixed 2-line height so dungeon canvas never shifts
             if (displayMode == AppDisplayMode.GAME && isInDungeon) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .fillMaxWidth()
+                        .heightIn(min = 42.dp)
                         .clickable { onOpenTab(FullScreenTab.MESSAGES) }
                         .padding(start = 10.dp, end = 8.dp, bottom = 6.dp)
                 ) {
@@ -181,7 +183,10 @@ fun PinnedHudBar(
                         imageVector = Icons.Default.Forum,
                         contentDescription = "메시지 전체보기",
                         tint = if (parsed.hasMorePrompt) AccentAmber else AccentBlue,
-                        modifier = Modifier.size(16.dp)
+                        modifier = Modifier
+                            .align(Alignment.Top)
+                            .padding(top = 1.dp)
+                            .size(16.dp)
                     )
                     Spacer(Modifier.width(8.dp))
                     Text(
@@ -195,9 +200,12 @@ fun PinnedHudBar(
                         color = if (parsed.topMessage.isNotBlank()) TextPrimary else TextSecondary,
                         fontSize = 13.sp,
                         lineHeight = 17.sp,
+                        minLines = 2,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier
+                            .weight(1f)
+                            .align(Alignment.Top)
                     )
 
                     if (parsed.hasMorePrompt) {

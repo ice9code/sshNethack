@@ -57,8 +57,7 @@ data class UserPreferences(
     val movementMode: MovementMode = MovementMode.VI_KEYS,
     val autoFollowCursor: Boolean = true,
     val autoPopupMenus: Boolean = false,
-    val tapToMove: Boolean = true,
-    val showDpad: Boolean = true
+    val tapToMove: Boolean = true
 )
 
 class ProfileRepository(context: Context) {
@@ -89,9 +88,6 @@ class ProfileRepository(context: Context) {
                         termType = obj.optString("termType", "xterm-256color")
                     )
                 )
-            }
-            if (list.size == 1) {
-                list.add(SshConfig.HARDFOUGHT_US)
             }
             list
         } catch (_: Exception) {
@@ -139,8 +135,7 @@ class ProfileRepository(context: Context) {
             movementMode = mode,
             autoFollowCursor = prefs.getBoolean(KEY_AUTO_FOLLOW, true),
             autoPopupMenus = prefs.getBoolean(KEY_AUTO_POPUP_MENUS, false),
-            tapToMove = prefs.getBoolean(KEY_TAP_TO_MOVE, true),
-            showDpad = prefs.getBoolean(KEY_SHOW_DPAD, true)
+            tapToMove = prefs.getBoolean(KEY_TAP_TO_MOVE, true)
         )
     }
 
@@ -150,7 +145,6 @@ class ProfileRepository(context: Context) {
             .putBoolean(KEY_AUTO_FOLLOW, userPrefs.autoFollowCursor)
             .putBoolean(KEY_AUTO_POPUP_MENUS, userPrefs.autoPopupMenus)
             .putBoolean(KEY_TAP_TO_MOVE, userPrefs.tapToMove)
-            .putBoolean(KEY_SHOW_DPAD, userPrefs.showDpad)
             .apply()
     }
 
@@ -162,7 +156,6 @@ class ProfileRepository(context: Context) {
         private const val KEY_AUTO_FOLLOW = "auto_follow_cursor"
         private const val KEY_AUTO_POPUP_MENUS = "auto_popup_menus"
         private const val KEY_TAP_TO_MOVE = "tap_to_move"
-        private const val KEY_SHOW_DPAD = "show_dpad"
 
         private fun createSecurePrefs(context: Context): SharedPreferences {
             return try {

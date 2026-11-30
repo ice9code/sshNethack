@@ -65,6 +65,22 @@ data class MessageEntry(
     val text: String
 )
 
+data class DungeonContext(
+    val onStairsUp: Boolean = false,
+    val onStairsDown: Boolean = false,
+    val onContainer: Boolean = false,
+    val onItems: Boolean = false,
+    val onCorpse: Boolean = false,
+    val onAltar: Boolean = false,
+    val onFountain: Boolean = false,
+    val nearClosedDoor: Boolean = false,
+    val nearOpenDoor: Boolean = false,
+    val nearTrap: Boolean = false,
+    val hasQuiveredAmmo: Boolean = false,
+    val isHungry: Boolean = false,
+    val isLowHp: Boolean = false
+)
+
 data class NetHackParsedState(
     val topMessage: String = "",
     val hasMorePrompt: Boolean = false,
@@ -75,7 +91,8 @@ data class NetHackParsedState(
     val rawScreenLines: List<String> = emptyList(),
     val playerRow: Int? = null,
     val playerCol: Int? = null,
-    val detectedNumberPadMode: MovementMode? = null
+    val detectedNumberPadMode: MovementMode? = null,
+    val dungeonContext: DungeonContext = DungeonContext()
 )
 
 /**
@@ -94,6 +111,10 @@ class NetHackScreenParser(
     private var lastRecordedMessage: String = ""
     private var lastKnownPlayerRow: Int? = null
     private var lastKnownPlayerCol: Int? = null
+    private var lastKnownDlvl: String? = null
+    private var rememberedMapGlyphs: HashMap<Long, Int> = HashMap()
+    private var standingUnderGlyph: Int = 0
+    private var hasQuiveredAmmo: Boolean = false
 
     @Synchronized
     fun reset() {
@@ -101,6 +122,10 @@ class NetHackScreenParser(
         lastRecordedMessage = ""
         lastKnownPlayerRow = null
         lastKnownPlayerCol = null
+        lastKnownDlvl = null
+        rememberedMapGlyphs.clear()
+        standingUnderGlyph = 0
+        hasQuiveredAmmo = false
     }
 
     @Synchronized
@@ -141,14 +166,26 @@ class NetHackScreenParser(
             }
         }
 
-        val promptChoices = extractPromptChoices(row0)
+        val promptChoices = if (isFullWidthTopMenu) emptyList() else extractPromptChoices(cleanTopMessage)
         val detectedNumPad = detectNumberPadOption(rawLines)
+
+        // Reset remembered map tiles when changing dungeon levels so glyphs from a previous floor don't leak
+        if (status.dlvl != null && status.dlvl != lastKnownDlvl) {
+            if (lastKnownDlvl != null) {
+                rememberedMapGlyphs.clear()
+                standingUnderGlyph = 0
+            }
+            lastKnownDlvl = status.dlvl
+        }
 
         // Track stable player '@' coordinates inside the dungeon map (rows 1..rows-3).
         // Never overwrite player coordinates when cursor jumps to Row 0 for message/--More-- output
         // or to bottom rows for status bar redraws!
         if (status.hasVitals && menu == null) {
             val mapEndRow = (snapshot.rows - 3).coerceAtLeast(1)
+            val prevRow = lastKnownPlayerRow
+            val prevCol = lastKnownPlayerCol
+
             val cursorInMap = snapshot.cursorRow in 1..mapEndRow && snapshot.cursorCol in 0 until snapshot.cols
             if (cursorInMap && !anyMore) {
                 lastKnownPlayerRow = snapshot.cursorRow
@@ -161,7 +198,35 @@ class NetHackScreenParser(
                     lastKnownPlayerCol = found.second
                 }
             }
+
+            val curRow = lastKnownPlayerRow
+            val curCol = lastKnownPlayerCol
+            if (curRow != null && curCol != null) {
+                // If '@' moved to a new tile, remember the dungeon glyph that was on that tile before '@' stepped on it!
+                if (curRow != prevRow || curCol != prevCol) {
+                    standingUnderGlyph = rememberedMapGlyphs[tileKey(curRow, curCol)] ?: 0
+                }
+                // Update remembered non-'@' map glyphs across dungeon rows
+                for (r in 1..mapEndRow) {
+                    val rowCells = snapshot.cells[r]
+                    for (c in 0 until snapshot.cols) {
+                        val cp = rowCells[c].codePoint
+                        if (cp != '@'.code && (r != curRow || c != curCol)) {
+                            rememberedMapGlyphs[tileKey(r, c)] = cp
+                        }
+                    }
+                }
+            }
         }
+
+        val dungeonContext = buildDungeonContext(
+            snapshot = snapshot,
+            cleanTopMessage = cleanTopMessage,
+            status = status,
+            menu = menu,
+            playerRow = lastKnownPlayerRow,
+            playerCol = lastKnownPlayerCol
+        )
 
         return NetHackParsedState(
             topMessage = cleanTopMessage,
@@ -173,7 +238,110 @@ class NetHackScreenParser(
             rawScreenLines = rawLines,
             playerRow = lastKnownPlayerRow,
             playerCol = lastKnownPlayerCol,
-            detectedNumberPadMode = detectedNumPad
+            detectedNumberPadMode = detectedNumPad,
+            dungeonContext = dungeonContext
+        )
+    }
+
+    private fun tileKey(row: Int, col: Int): Long = (row.toLong() shl 16) or (col.toLong() and 0xFFFFL)
+
+    private fun buildDungeonContext(
+        snapshot: TerminalSnapshot,
+        cleanTopMessage: String,
+        status: NetHackStatus,
+        menu: ParsedMenu?,
+        playerRow: Int?,
+        playerCol: Int?
+    ): DungeonContext {
+        val msgLower = cleanTopMessage.lowercase()
+        val menuTextLower = menu?.lines?.joinToString(" ") {
+            when (it) {
+                is MenuLine.Header -> it.text
+                is MenuLine.Item -> it.entry.text
+            }
+        }?.lowercase() ?: ""
+
+        // Track Quiver (`Q`) state from gameplay messages and inventory screen
+        when {
+            msgLower.contains("nothing in your quiver") ||
+                msgLower.contains("no ammo") ||
+                msgLower.contains("quiver is empty") ||
+                msgLower.contains("you have no weapons to ready") -> {
+                hasQuiveredAmmo = false
+            }
+            msgLower.contains("in your quiver") ||
+                msgLower.contains("in quiver") ||
+                msgLower.contains("ready to fire") ||
+                msgLower.contains("now ready") ||
+                menuTextLower.contains("(in quiver)") -> {
+                hasQuiveredAmmo = true
+            }
+        }
+
+        val underChar = standingUnderGlyph.toChar()
+
+        val onStairsUp = underChar == '<' ||
+            msgLower.contains("staircase up") ||
+            msgLower.contains("ladder up")
+        val onStairsDown = underChar == '>' ||
+            msgLower.contains("staircase down") ||
+            msgLower.contains("ladder down")
+        val onAltar = underChar == '_' || msgLower.contains(" altar")
+        val onFountain = underChar == '{' || msgLower.contains("fountain") || msgLower.contains("sink")
+        val onContainer = msgLower.contains("chest") ||
+            msgLower.contains("large box") ||
+            msgLower.contains("ice box") ||
+            msgLower.contains("bag of") ||
+            msgLower.contains("a sack") ||
+            msgLower.contains("oilskin sack")
+        val onCorpse = msgLower.contains("corpse")
+        val onItems = msgLower.contains("you see here") ||
+            msgLower.contains("things that are here") ||
+            msgLower.contains("several objects here") ||
+            msgLower.contains("many objects here") ||
+            underChar in ITEM_FLOOR_GLYPHS
+
+        var nearClosedDoor = false
+        var nearOpenDoor = false
+        var nearTrap = false
+        if (playerRow != null && playerCol != null && menu == null) {
+            val mapEndRow = (snapshot.rows - 3).coerceAtLeast(1)
+            for (dr in -1..1) {
+                for (dc in -1..1) {
+                    if (dr == 0 && dc == 0) continue
+                    val nr = playerRow + dr
+                    val nc = playerCol + dc
+                    if (nr in 1..mapEndRow && nc in 0 until snapshot.cols) {
+                        when (snapshot.cells[nr][nc].codePoint.toChar()) {
+                            '+' -> nearClosedDoor = true
+                            '^' -> nearTrap = true
+                        }
+                    }
+                }
+            }
+            if (msgLower.contains("open door")) nearOpenDoor = true
+        }
+
+        val isHungry = status.alerts.any {
+            it.equals("Hungry", true) || it.equals("Weak", true) || it.equals("Fainting", true)
+        }
+        val isLowHp = status.hp != null && status.maxHp != null &&
+            status.maxHp > 0 && (status.hp.toFloat() / status.maxHp.toFloat()) <= 0.35f
+
+        return DungeonContext(
+            onStairsUp = onStairsUp,
+            onStairsDown = onStairsDown,
+            onContainer = onContainer,
+            onItems = onItems,
+            onCorpse = onCorpse,
+            onAltar = onAltar,
+            onFountain = onFountain,
+            nearClosedDoor = nearClosedDoor,
+            nearOpenDoor = nearOpenDoor,
+            nearTrap = nearTrap,
+            hasQuiveredAmmo = hasQuiveredAmmo,
+            isHungry = isHungry,
+            isLowHp = isLowHp
         )
     }
 
@@ -204,13 +372,34 @@ class NetHackScreenParser(
         return combined
     }
 
-    private fun extractPromptChoices(row0: String): List<Char> {
-        val bracketMatch = BRACKET_CHOICES_REGEX.find(row0) ?: return emptyList()
-        val inner = bracketMatch.groupValues[1]
+    private fun extractPromptChoices(text: String): List<Char> {
+        val bracketMatch = BRACKET_CHOICES_REGEX.find(text) ?: return emptyList()
+        val rawInner = bracketMatch.groupValues[1]
+        // Strip English conjunction "or" in item prompts like "[a-ce or ?*]" or "[dg or ?*]"
+        val cleaned = PROMPT_OR_REGEX.replace(rawInner, " ")
         val choices = LinkedHashSet<Char>()
-        for (ch in inner) {
-            if (ch.isLetter() || ch == '*' || ch == '?') {
-                choices.add(ch)
+        val tokens = cleaned.trim().split(Regex("""\s+""")).filter { it.isNotEmpty() }
+        for (token in tokens) {
+            var i = 0
+            while (i < token.length) {
+                val ch = token[i]
+                if (i + 2 < token.length && token[i + 1] == '-' && ch.isLetter() && token[i + 2].isLetter()) {
+                    val endCh = token[i + 2]
+                    if (endCh >= ch && (endCh - ch) <= 4) {
+                        var c = ch
+                        while (c <= endCh) {
+                            choices.add(c)
+                            c++
+                        }
+                    }
+                    i += 3
+                    continue
+                }
+                when {
+                    ch.isLetter() || ch == '*' || ch == '?' || ch == '$' -> choices.add(ch)
+                    ch == '-' && token.length == 1 -> choices.add('-')
+                }
+                i++
             }
         }
         return choices.toList()
@@ -467,7 +656,8 @@ class NetHackScreenParser(
         private val CH_REGEX = Regex("""\bCh:(\d+)""")
         private val ALIGN_REGEX = Regex("""\b(Lawful|Neutral|Chaotic)\b""")
 
-        private val BRACKET_CHOICES_REGEX = Regex("""\[([a-zA-Z*?\s]+)]""")
+        private val BRACKET_CHOICES_REGEX = Regex("""\[([a-zA-Z0-9$*?\-\s/]+)]""")
+        private val PROMPT_OR_REGEX = Regex("""\bor\b""", RegexOption.IGNORE_CASE)
         private val MENU_FOOTER_REGEX = Regex("""\((?:end|\d+\s+of\s+\d+)\)|--More--""")
 
         // Matches start-of-line or >=2 spaces (right-pane gap) followed by `a - item`, `a + item`, or `l) Login`
@@ -484,6 +674,7 @@ class NetHackScreenParser(
         private val BLESSED_REGEX = Regex("""\bblessed\b""", RegexOption.IGNORE_CASE)
         private val UNCURSED_REGEX = Regex("""\buncursed\b""", RegexOption.IGNORE_CASE)
         private val CURSED_REGEX = Regex("""\bcursed\b""", RegexOption.IGNORE_CASE)
+        private val ITEM_FLOOR_GLYPHS = setOf(')', '[', '!', '?', '/', '=', '"', '%', '*', '$', '(')
         private val NUMBER_PAD_LINE_REGEX = Regex(
             """\bnumber_pad\b\s*(?:\[([^\]]+)\]|[:=]\s*(\S+)|\s+(on|off|true|false|[0-4])\b)""",
             RegexOption.IGNORE_CASE

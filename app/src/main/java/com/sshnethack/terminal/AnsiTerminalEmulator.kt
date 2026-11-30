@@ -183,6 +183,10 @@ class AnsiTerminalEmulator(
 
             STATE_DCS_ESC -> {
                 state = STATE_GROUND
+                if (cp != '\\'.code) {
+                    state = STATE_ESC
+                    handleEsc(cp)
+                }
             }
         }
     }

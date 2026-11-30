@@ -141,6 +141,7 @@ fun TerminalCanvas(
         val latestTapToMove by rememberUpdatedState(tapToMove)
         val latestHasMore by rememberUpdatedState(hasMorePrompt)
         val latestIsInGame by rememberUpdatedState(isInGame)
+        val latestCropHudRows by rememberUpdatedState(cropHudRows)
         val latestAutoFollow by rememberUpdatedState(autoFollowCursor)
         val latestOnZoomChange by rememberUpdatedState(onZoomChange)
         val latestOnMoveDirection by rememberUpdatedState(onMoveDirection)
@@ -231,7 +232,7 @@ fun TerminalCanvas(
                                 val newScale = (oldScale * zoomChange).coerceIn(1.0f, 4.0f)
 
                                 if (newScale != oldScale) {
-                                    val edgeCenter = latestIsInGame && newScale > 1.02f
+                                    val edgeCenter = latestIsInGame && latestCropHudRows && newScale > 1.02f
                                     if (latestAutoFollow && edgeCenter) {
                                         val nextCellW = latestBaseCellW * newScale
                                         val nextCellH = latestBaseCellH * newScale
@@ -249,7 +250,7 @@ fun TerminalCanvas(
                                     }
                                     latestOnZoomChange(newScale)
                                 } else if (panChange != Offset.Zero) {
-                                    val edgeCenter = latestIsInGame && oldScale > 1.02f
+                                    val edgeCenter = latestIsInGame && latestCropHudRows && oldScale > 1.02f
                                     panX = clampPanXFor(panX + panChange.x, oldScale, latestBaseCellW, latestCols, latestViewW, edgeCenter)
                                     panY = clampPanYFor(panY + panChange.y, oldScale, latestBaseCellH, latestVisibleRows, latestViewH, edgeCenter)
                                 }
@@ -262,7 +263,7 @@ fun TerminalCanvas(
 
                                 if (latestZoom > 1.02f && maxDisplacement > tapSlopPx) {
                                     val delta = current - lastSinglePos
-                                    val edgeCenter = latestIsInGame
+                                    val edgeCenter = latestIsInGame && latestCropHudRows
                                     panX = clampPanXFor(panX + delta.x, latestZoom, latestBaseCellW, latestCols, latestViewW, edgeCenter)
                                     panY = clampPanYFor(panY + delta.y, latestZoom, latestBaseCellH, latestVisibleRows, latestViewH, edgeCenter)
                                     if (pressed[0].positionChanged()) pressed[0].consume()
@@ -283,7 +284,7 @@ fun TerminalCanvas(
                                 val curScale = latestZoom
                                 val cW = latestBaseCellW * curScale
                                 val cH = latestBaseCellH * curScale
-                                val edgeCenter = curScale > 1.02f
+                                val edgeCenter = latestCropHudRows && curScale > 1.02f
                                 val curOriginX = clampPanXFor(panX, curScale, latestBaseCellW, latestCols, latestViewW, edgeCenter)
                                 val curOriginY = clampPanYFor(panY, curScale, latestBaseCellH, latestVisibleRows, latestViewH, edgeCenter)
                                 val displayPlayerRow = latestPlayerRow - latestVisibleStartRow

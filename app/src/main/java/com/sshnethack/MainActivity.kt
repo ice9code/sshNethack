@@ -9,37 +9,52 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.sshnethack.nethack.AppDisplayMode
 import com.sshnethack.nethack.FullScreenTab
 import com.sshnethack.nethack.NetHackViewModel
 import com.sshnethack.ssh.ConnectionState
+import com.sshnethack.ui.AccentGreen
 import com.sshnethack.ui.SshNethackTheme
 import com.sshnethack.ui.BottomStatusBar
 import com.sshnethack.ui.ConnectScreen
 import com.sshnethack.ui.FullScreenReaderOverlay
 import com.sshnethack.ui.LineInputBar
+import com.sshnethack.ui.MoreCommandsOverlay
 import com.sshnethack.ui.PinnedHudBar
 import com.sshnethack.ui.QuickActionBar
 import com.sshnethack.ui.RawKeyboardCaptureView
 import com.sshnethack.ui.TerminalBg
 import com.sshnethack.ui.TerminalCanvas
 import com.sshnethack.ui.TerminalModeBar
+import com.sshnethack.ui.TextPrimary
+import com.sshnethack.ui.TextSecondary
 
 class MainActivity : ComponentActivity() {
 
@@ -102,6 +117,7 @@ private fun SshNethackApp(viewModel: NetHackViewModel) {
     var zoomScale by remember { mutableFloatStateOf(1.0f) }
     var keyboardRequestToken by remember { mutableIntStateOf(0) }
     var hideKeyboardToken by remember { mutableIntStateOf(0) }
+    var showMoreCommands by remember { mutableStateOf(false) }
     val isGameMode = uiState.displayMode == AppDisplayMode.GAME
     val isDungeonGameplay = isGameMode && uiState.isInDungeon
 
@@ -115,6 +131,7 @@ private fun SshNethackApp(viewModel: NetHackViewModel) {
                 zoomScale = 2.4f
             }
         } else {
+            showMoreCommands = false
             zoomScale = 1.0f
             keyboardRequestToken++
         }
@@ -124,20 +141,18 @@ private fun SshNethackApp(viewModel: NetHackViewModel) {
         color = TerminalBg,
         modifier = Modifier.fillMaxSize()
     ) {
-        // Hidden direct InputConnection view for zero-lag single-keystroke input
-        if (!uiState.showLineInputBar) {
-            RawKeyboardCaptureView(
-                keyboardRequestToken = keyboardRequestToken,
-                hideKeyboardToken = hideKeyboardToken,
-                onChar = viewModel::sendChar,
-                onCtrlChar = viewModel::sendCtrlChar,
-                onBackspace = viewModel::sendBackspace,
-                onEnter = viewModel::sendEnter,
-                onEscape = viewModel::sendEscape,
-                onTab = viewModel::sendTab,
-                onArrow = viewModel::sendArrowKey
-            )
-        }
+        // Keep hidden direct InputConnection view mounted so toggling LineInputBar never resets its show/hide tokens
+        RawKeyboardCaptureView(
+            keyboardRequestToken = keyboardRequestToken,
+            hideKeyboardToken = hideKeyboardToken,
+            onChar = viewModel::sendChar,
+            onCtrlChar = viewModel::sendCtrlChar,
+            onBackspace = viewModel::sendBackspace,
+            onEnter = viewModel::sendEnter,
+            onEscape = viewModel::sendEscape,
+            onTab = viewModel::sendTab,
+            onArrow = viewModel::sendArrowKey
+        )
 
         Column(
             modifier = Modifier
@@ -164,25 +179,60 @@ private fun SshNethackApp(viewModel: NetHackViewModel) {
                 onDisconnect = viewModel::disconnect
             )
 
-            TerminalCanvas(
-                snapshot = uiState.snapshot,
-                playerRow = uiState.parsed.playerRow,
-                playerCol = uiState.parsed.playerCol,
-                zoomScale = zoomScale,
-                autoFollowCursor = isDungeonGameplay && uiState.preferences.autoFollowCursor,
-                tapToMove = isDungeonGameplay && uiState.preferences.tapToMove,
-                hasMorePrompt = isDungeonGameplay && uiState.parsed.hasMorePrompt,
-                isInGame = isDungeonGameplay,
-                cropHudRows = isDungeonGameplay && uiState.parsed.status.hasVitals,
-                onZoomChange = { zoomScale = it },
-                onMoveDirection = { dir -> viewModel.sendDirection(dir, forceRun = false) },
-                onRunDirection = { dir -> viewModel.sendDirection(dir, forceRun = true) },
-                onAdvanceMore = { viewModel.sendChar(' ') },
-                onTapInLobby = { keyboardRequestToken++ },
+            Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-            )
+            ) {
+                TerminalCanvas(
+                    snapshot = uiState.snapshot,
+                    playerRow = uiState.parsed.playerRow,
+                    playerCol = uiState.parsed.playerCol,
+                    zoomScale = zoomScale,
+                    autoFollowCursor = isDungeonGameplay && uiState.preferences.autoFollowCursor,
+                    tapToMove = isDungeonGameplay && uiState.preferences.tapToMove,
+                    hasMorePrompt = isDungeonGameplay && uiState.parsed.hasMorePrompt,
+                    isInGame = isDungeonGameplay,
+                    cropHudRows = isDungeonGameplay && uiState.parsed.status.hasVitals,
+                    onZoomChange = { zoomScale = it },
+                    onMoveDirection = { dir -> viewModel.sendDirection(dir, forceRun = false) },
+                    onRunDirection = { dir -> viewModel.sendDirection(dir, forceRun = true) },
+                    onAdvanceMore = { viewModel.sendChar(' ') },
+                    onTapInLobby = { keyboardRequestToken++ },
+                    modifier = Modifier.fillMaxSize()
+                )
+
+                if (isDungeonGameplay && uiState.isInitializingDungeon) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(TerminalBg)
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                color = AccentGreen,
+                                strokeWidth = 2.5.dp,
+                                modifier = Modifier.size(28.dp)
+                            )
+                            Text(
+                                text = "초기화 중...",
+                                color = TextPrimary,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "서버 옵션 확인 중",
+                                color = TextSecondary,
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+                }
+            }
 
             // Character Status Panel is shown ONLY in Game Mode during dungeon play
             if (isDungeonGameplay) {
@@ -201,26 +251,20 @@ private fun SshNethackApp(viewModel: NetHackViewModel) {
             if (isDungeonGameplay) {
                 QuickActionBar(
                     parsed = uiState.parsed,
-                    runArmed = uiState.runPrefixArmed,
-                    showDpad = uiState.preferences.showDpad,
                     movementMode = uiState.preferences.movementMode,
                     onDirection = { dir -> viewModel.sendDirection(dir, forceRun = false) },
                     onOpenInventory = viewModel::openFullScreenInventory,
-                    onSendChar = viewModel::sendChar,
-                    onSendCtrl = viewModel::sendCtrlChar,
-                    onSendMeta = viewModel::sendMetaChar,
-                    onSendRaw = viewModel::sendRawString,
-                    onToggleRun = viewModel::toggleRunPrefix,
-                    onToggleDpad = {
-                        viewModel.updatePreferences { it.copy(showDpad = !it.showDpad) }
-                    },
+                    onOpenMoreCommands = { showMoreCommands = true },
                     onShowSoftKeyboard = {
                         if (uiState.showLineInputBar) {
                             viewModel.toggleLineInputBar()
                         }
                         keyboardRequestToken++
                     },
-                    onToggleLineInput = viewModel::toggleLineInputBar
+                    onSendChar = viewModel::sendChar,
+                    onSendCtrl = viewModel::sendCtrlChar,
+                    onSendMeta = viewModel::sendMetaChar,
+                    onSendRaw = viewModel::sendRawString
                 )
             } else {
                 TerminalModeBar(
@@ -239,7 +283,7 @@ private fun SshNethackApp(viewModel: NetHackViewModel) {
             }
         }
 
-        // Full-Screen Message / Inventory Overlay is shown ONLY in Game Mode during dungeon play
+        // Full-Screen Message / Inventory & More Commands Overlays (Game Mode dungeon play ONLY)
         if (isDungeonGameplay) {
             FullScreenReaderOverlay(
                 activeTab = uiState.fullScreenTab,
@@ -252,6 +296,22 @@ private fun SshNethackApp(viewModel: NetHackViewModel) {
                 onSelectMenuItem = viewModel::selectMenuItem,
                 onEscape = viewModel::sendEscape,
                 onEnter = viewModel::sendEnter
+            )
+
+            MoreCommandsOverlay(
+                visible = showMoreCommands,
+                onDismiss = { showMoreCommands = false },
+                onSendChar = viewModel::sendChar,
+                onSendCtrl = viewModel::sendCtrlChar,
+                onSendMeta = viewModel::sendMetaChar,
+                onSendRaw = viewModel::sendRawString,
+                onShowSoftKeyboard = {
+                    if (uiState.showLineInputBar) {
+                        viewModel.toggleLineInputBar()
+                    }
+                    keyboardRequestToken++
+                },
+                onToggleLineInput = viewModel::toggleLineInputBar
             )
         }
     }

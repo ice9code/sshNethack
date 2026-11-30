@@ -25,6 +25,7 @@ import kotlinx.coroutines.runBlocking
 import java.io.File
 import java.io.OutputStream
 import java.util.Properties
+import java.util.concurrent.atomic.AtomicLong
 
 sealed interface ConnectionState {
     data object Disconnected : ConnectionState
@@ -49,8 +50,13 @@ class SshSessionManager(
     private val _hostKeyPrompt = MutableStateFlow<HostKeyPrompt?>(null)
     val hostKeyPrompt: StateFlow<HostKeyPrompt?> = _hostKeyPrompt.asStateFlow()
 
+    @Volatile
     private var pendingHostKeyDecision: CompletableDeferred<Boolean>? = null
+
+    @Volatile
     private var pendingHostKeyEntry: Pair<String, String>? = null
+
+    private val connectionGen = AtomicLong(0L)
 
     private val _incomingBytes = MutableSharedFlow<ByteArray>(extraBufferCapacity = 256)
     val incomingBytes: SharedFlow<ByteArray> = _incomingBytes.asSharedFlow()
@@ -67,6 +73,7 @@ class SshSessionManager(
 
     fun connect(config: SshConfig, onConnected: () -> Unit = {}, onDisconnected: () -> Unit = {}) {
         disconnect()
+        val myGen = connectionGen.incrementAndGet()
         _connectionState.value = ConnectionState.Connecting(config.displayTarget)
 
         val outChan = Channel<ByteArray>(capacity = 512)
@@ -75,6 +82,7 @@ class SshSessionManager(
         sessionJob = scope.launch {
             var session: Session? = null
             var channel: ChannelShell? = null
+            var localWriteJob: Job? = null
             try {
                 val jsch = JSch()
                 jsch.hostKeyRepository = createTofuRepository(config)
@@ -90,6 +98,7 @@ class SshSessionManager(
                 }
 
                 session = jsch.getSession(config.username.trim(), config.host.trim(), config.port)
+                if (connectionGen.get() != myGen) return@launch
                 activeSession = session
 
                 if (config.password.isNotEmpty() && config.privateKeyPem.isBlank()) {
@@ -116,6 +125,7 @@ class SshSessionManager(
                 session.serverAliveCountMax = 4
 
                 session.connect(20_000)
+                if (connectionGen.get() != myGen) return@launch
 
                 channel = session.openChannel("shell") as ChannelShell
                 activeShell = channel
@@ -126,11 +136,12 @@ class SshSessionManager(
                 val inputStream = channel.inputStream
                 val outputStream: OutputStream = channel.outputStream
                 channel.connect(15_000)
+                if (connectionGen.get() != myGen) return@launch
 
                 _connectionState.value = ConnectionState.Connected(config)
                 onConnected()
 
-                writeJob = launch {
+                localWriteJob = launch {
                     try {
                         for (packet in outChan) {
                             outputStream.write(packet)
@@ -140,9 +151,10 @@ class SshSessionManager(
                         // Stream closed on disconnect
                     }
                 }
+                writeJob = localWriteJob
 
                 val readBuf = ByteArray(8192)
-                while (isActive && !channel.isClosed && session.isConnected) {
+                while (isActive && !channel.isClosed && session.isConnected && connectionGen.get() == myGen) {
                     val readCount = inputStream.read(readBuf)
                     if (readCount < 0) break
                     if (readCount > 0) {
@@ -150,25 +162,28 @@ class SshSessionManager(
                     }
                 }
 
-                if (_connectionState.value is ConnectionState.Connected) {
+                if (connectionGen.get() == myGen && _connectionState.value is ConnectionState.Connected) {
                     _connectionState.value = ConnectionState.Disconnected
                 }
             } catch (e: Exception) {
                 val msg = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
-                if (_connectionState.value !is ConnectionState.Disconnected) {
+                if (connectionGen.get() == myGen && _connectionState.value !is ConnectionState.Disconnected) {
                     _connectionState.value = ConnectionState.Error("SSH connection failed: $msg")
                 }
             } finally {
-                _hostKeyPrompt.value = null
-                pendingHostKeyDecision?.cancel()
-                pendingHostKeyDecision = null
                 outChan.close()
-                writeJob?.cancel()
+                localWriteJob?.cancel()
                 runCatching { channel?.disconnect() }
                 runCatching { session?.disconnect() }
-                activeShell = null
-                activeSession = null
-                onDisconnected()
+                if (connectionGen.get() == myGen) {
+                    _hostKeyPrompt.value = null
+                    pendingHostKeyDecision?.cancel()
+                    pendingHostKeyDecision = null
+                    pendingHostKeyEntry = null
+                    activeShell = null
+                    activeSession = null
+                    onDisconnected()
+                }
             }
         }
     }
@@ -202,9 +217,11 @@ class SshSessionManager(
     }
 
     fun disconnect() {
+        connectionGen.incrementAndGet()
         _hostKeyPrompt.value = null
         pendingHostKeyDecision?.complete(false)
         pendingHostKeyDecision = null
+        pendingHostKeyEntry = null
         outgoingChannel?.close()
         outgoingChannel = null
         writeJob?.cancel()
